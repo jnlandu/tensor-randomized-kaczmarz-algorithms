@@ -62,12 +62,54 @@ def _seed_context(seed: int | None, tensor_device: torch.device):
 #  1. Tensor Randomized Extended Kaczmarz
 # -----------------------------------------
 
-def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED):
+def _resolve_rcond(Ablk, rcond):
+    """rcond=None -> torch.linalg.pinv's default cutoff max(rows, cols) * eps of
+    the dtype (t_pinv_apply passes rcond positionally, which rejects None)."""
+    if rcond is not None:
+        return rcond
+    return max(Ablk.shape[0], Ablk.shape[1]) * torch.finfo(Ablk.dtype).eps
+
+
+def _tube_pinv_fourier(D_hat, rcond):
+    """
+    Pseudoinverse of tubes given by their Fourier coefficients.
+
+    D_hat: (..., p) real, nonnegative: the Fourier coefficients of the tubes
+           A_{:,j,:}^T * A_{:,j,:} (or A_{i,:,:} * A_{i,:,:}^T), i.e.
+           D_hat[..., s] = ||hat(A)_{:,j}(s)||^2.
+    The singular values of bcirc(A_{:,j,:}) are sqrt(D_hat[j, s]); as in a
+    matrix pseudoinverse, those below rcond * (largest one) are treated as 0.
+    Returns the Fourier coefficients of the pseudoinverse tubes, same shape.
+    """
+    sv = torch.sqrt(D_hat)
+    keep = sv > rcond * sv.amax(dim=-1, keepdim=True)
+    return torch.where(keep, 1.0 / torch.where(keep, D_hat, torch.ones_like(D_hat)),
+                       torch.zeros_like(D_hat))
+
+
+def _apply_tube(tube_inv_hat, Y):
+    """t-product of a tube (given by its Fourier coefficients, shape (p,))
+    with Y of shape (r, k, p): scales each Fourier slice of Y."""
+    Yf = torch.fft.fft(Y, dim=2)
+    return torch.fft.ifft(Yf * tube_inv_hat, dim=2).real.to(Y.dtype)
+
+
+def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED, rcond=1e-6):
     """
     Tensor randomized extended Kaczmarz algorithm.
     A tensor version of the Randomized Extended Kaczmarz (REK) method.
     It solves  the tensor linear sysrtem A *_t X = B,
     which may be inconsistent.
+
+    The updates are the orthogonal projections of Huang and Zhong (2024):
+        Z <- Z - A_j * (A_j^T * A_j)^dagger * A_j^T * Z,
+        X <- X - A_i^T * (A_i * A_i^T)^dagger * (A_i * X - B_i + Z_i),
+    with A_j = A(:,j,:) and A_i = A(i,:,:). A_j^T * A_j and A_i * A_i^T are
+    tubes, so their pseudoinverses are applied exactly in the Fourier domain
+    (division of each Fourier slice by ||hat(A)_j(s)||^2), with no SVD.
+    (Earlier versions divided by ||A_j||_F^2 instead; that step is a
+    projection only when p = 1, and diverges when
+    ||bcirc(A_j)||_2^2 > 2 ||A_j||_F^2.)
 
     Parameters:
     -----------
@@ -80,6 +122,12 @@ def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED):
     x_ls: torch. The least-square solution.
 
     tol: stopping tolerance (relative solution error).
+
+    rcond: relative cutoff for the tube pseudoinverses (on the singular values
+        of bcirc(A_j), relative to the largest one). Default 1e-6.
+        None: max(rows, cols) * eps of A's dtype, as torch.linalg.pinv, i.e.
+        m * eps for the lateral slices (m x 1) and n * eps for the horizontal
+        slices (1 x n).
 
 
     Returns:
@@ -105,7 +153,6 @@ def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED):
     ...     T=1000,
     ...     x_ls=torch.tensor(X_ls, dtype=DTYPE, device=device),
     ...     tol=1e-5,
-    ...     pinv_tol=1e-12,
     ...     seed=42
     ... )
     >>> print(f"Converged in {iters} iterations, runtime: {runtime:.4f} seconds")
@@ -141,10 +188,19 @@ def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED):
     p_row = row_norms_sq / (total_norm + 1e-12)  # (m,)
     # ---------------- end compute row and column probabilities  ----------------
 
+    # ---- Pseudoinverses of the tubes A_j^T*A_j and A_i*A_i^T (Fourier domain) ----
+    A_hat_abs2 = torch.fft.fft(A, dim=2).abs() ** 2             # (m, n, p)
+    eps = torch.finfo(A.dtype).eps
+    rc_col = m * eps if rcond is None else rcond
+    rc_row = n * eps if rcond is None else rcond
+    col_tube_inv = _tube_pinv_fourier(A_hat_abs2.sum(dim=0), rc_col)  # (n, p)
+    row_tube_inv = _tube_pinv_fourier(A_hat_abs2.sum(dim=1), rc_row)  # (m, p)
+    del A_hat_abs2
+
     # Initialize: X^0 = 0, Z^0 = B
     X = torch.zeros(n, k, p, dtype=A.dtype, device=A.device)
     Z = B.clone()
-    
+
     res_hist = []
     x_hist = []
 
@@ -166,8 +222,8 @@ def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED):
             A_col = A[:, j:j+1, :]              # (m,1,p)
             trans_A = t_transpose(A_col)        # (1,m,p)  (paper's A_{:,j,:}^*)
             tmp = t_product(trans_A, Z)         # (1,k,p)
-            denomZ = t_frobenius_norm(A_col) ** 2  # = col_norms_sq[j] #|| A(:, j, :) ||_F^2
-            Z = Z - t_product(A_col, tmp) / (denomZ + 1e-12)   # (m,k,p)
+            tmp = _apply_tube(col_tube_inv[j], tmp)   # (A_j^T * A_j)^dagger * tmp
+            Z = Z - t_product(A_col, tmp)       # (m,k,p)
 
         # =======================================================
         # X-update (row step)
@@ -181,8 +237,8 @@ def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED):
             trans_A_row = t_transpose(A_row)        # (n,1,p)  (paper's A_{i,:,:}^*)
             A_row_X = t_product(A_row, X)           # (1,k,p)
             R_I = A_row_X - B[i:i+1, :, :] + Z[i:i+1, :, :]   # (1,k,p)
-            denomX = t_frobenius_norm(A_row) ** 2      # = row_norms_sq[i]  # || A(i, :, :) ||_F^2
-            X = X - t_product(trans_A_row, R_I) / (denomX + 1e-12)
+            R_I = _apply_tube(row_tube_inv[i], R_I)   # (A_i * A_i^T)^dagger * R_I
+            X = X - t_product(trans_A_row, R_I)
 
         # ----- Monitoring  the RSE  ----------
             rse = rel_se(X, x_ls)
@@ -200,7 +256,8 @@ def trek_algorithm(A, B, T, x_ls, tol=1e-5, seed: int | None = SEED):
 # --------------------------------------------------
 #  2. Tensor Randomized Block Kaczmarz
 # ---------------------------------------------------
-def trebk_algorithm(A, B, T, x_ls, row_partitions=None, col_partitions=None, tol=1e-5, seed: int | None = SEED):
+def trebk_algorithm(A, B, T, x_ls, row_partitions=None, col_partitions=None, tol=1e-5, seed: int | None = SEED,
+                    rcond=1e-12):
     """
     Tensor Randomized Extended Block Kaczmarz (TREBK) algorithm.
 
@@ -212,6 +269,8 @@ def trebk_algorithm(A, B, T, x_ls, row_partitions=None, col_partitions=None, tol
     row_partitions: list of LongTensor index blocks (partition of rows). If None: 10 blocks.
     col_partitions: list of LongTensor index blocks (partition of columns). If None: 10 blocks.
     tol: stopping tolerance on relative residual ||B - A*X||_F / ||B||_F
+    rcond: relative cutoff of the slice-wise pseudoinverses (torch.linalg.pinv).
+        None: PyTorch's default, max(rows, cols) * eps of the dtype.
 
 
     Returns
@@ -298,7 +357,7 @@ def trebk_algorithm(A, B, T, x_ls, row_partitions=None, col_partitions=None, tol
         # Update z: Z = Z - A(:,J,:) * (A(:,J,:)^T * A(:,J,:))^† *  Z)
             A_J = A[:, J, :]                     # (m, |J|, p)
             # A_J_T = t_transpose(A_J)             # (|J|, m, p)
-            AJZ = t_pinv_apply(A_J, Z)           # (|J|, k, p)
+            AJZ = t_pinv_apply(A_J, Z, rcond=_resolve_rcond(A_J, rcond))   # (|J|, k, p)
             Z = Z - t_product(A_J, AJZ)          # (m,k,p)
 
         # =======================================================
@@ -312,7 +371,7 @@ def trebk_algorithm(A, B, T, x_ls, row_partitions=None, col_partitions=None, tol
             A_I = A[I, :, :]                      # (|I|, n, p)
             A_I_X = t_product(A_I, X)             # (|I|, k, p)
             R_I = A_I_X - B[I, :, :] + Z[I, :, :] # (|I|, k, p)
-            step = t_pinv_apply(A_I, R_I)         # (n, k, p)
+            step = t_pinv_apply(A_I, R_I, rcond=_resolve_rcond(A_I, rcond))   # (n, k, p)
             X = X - step
 
         # ----- Monitoring  the RSE  ----------
@@ -433,7 +492,7 @@ def tregbk_algorithm(A, B, T, x_ls, delta=0.9, row_partitions=None,
         # 5) Z update: Z <- Z - A_{:,tau,:} * (A_{:,tau,:})^† * Z
         # =======================================================
             A_tau = A[:, tau, :]                            # (m, |tau|, p)
-            A_tau_Z = t_pinv_apply(A_tau, Z, rcond=rcond)   # (|tau|, k, p)
+            A_tau_Z = t_pinv_apply(A_tau, Z, rcond=_resolve_rcond(A_tau, rcond))   # (|tau|, k, p)
             Z = Z - t_product(A_tau, A_tau_Z)               # (m, k, p)
 
         # =======================================================
@@ -448,7 +507,7 @@ def tregbk_algorithm(A, B, T, x_ls, delta=0.9, row_partitions=None,
             A_I = A[I, :, :]                                    # (|I|, n, p)
             A_I_X = t_product(A_I, X)                           # (|I|, k, p)
             R_I = A_I_X - B[I, :, :] + Z[I, :, :]               # (|I|, k, p)
-            step = t_pinv_apply(A_I, R_I, rcond=rcond)          # (n, k, p)
+            step = t_pinv_apply(A_I, R_I, rcond=_resolve_rcond(A_I, rcond))          # (n, k, p)
             X = X - step
 
         #  -------- Monitoring  the RSE  ----------
