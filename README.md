@@ -99,10 +99,24 @@ source trk_env/bin/activate  # On Windows use `trk_env\Scripts\activate`
   - `utils.py`: Utility functions for block generation (for block averaging methods) and problem generation.
 - `example.ipynb`: A Jupyter notebook demonstrating how to use the package.
 
+#### Citation
+```bibtex
+@unpublished{mabiala2026tensor-tools,
+  author = {Mabiala, J.N.},
+  title = {Python implementation of some tensor randomized Kaczmarz algorithms},
+  year = {2026},
+  note = {To appear},
+  url = {https://github.com/jnlandu/tensor-randomized-kaczmarz-algorithms}
+}
+```
 ## Contributing
 Contributions are welcome! If you find a bug or have a feature request, please open an issue or submit a PR.
 ## License
 This project is licensed under the MIT License. See the [LICENSE](https://github.com/jnlandu/tensor-randomized-kaczmarz-algorithms/blob/main/LICENSE).
+## Open to Collaborate
+
+We welcome collaborations and contributions from the research community. If you're interested in working together on tensor algorithms, optimizations, or applications, please feel free to reach out by opening an issue or contacting the maintainers.
+
 
 
 
